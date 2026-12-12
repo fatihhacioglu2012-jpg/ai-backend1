@@ -1,6 +1,39 @@
 /*
  * ═══════════════════════════════════════════════════════════════════
- *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.11.1]
+ *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.11.2]
+ *
+ *  V5.11.1 → V5.11.2 düzeltmesi (IMU montaj dönüşümü + mixer işareti +
+ *  test eksen remap; iki bağımsız burun-yukarı ham IMU ölçümüyle kanıtlandı):
+ *   [SB2] KESİN HATA (montaj kaynaklı) — kart yalnız ÇİP-AŞAĞI değil,
+ *        EK OLARAK gövde etrafında 90° YAW yatık monte. İki bağımsız
+ *        ölçümde (burun-yukarı ~33°, M1+M4/ön kenar yukarı) ham IMU:
+ *        aX≈0 (−0.005..−0.03), aY≈−0.53, aZ≈−0.85. Bu, ham X'in YAN
+ *        ekseni, ham Y'nin KUYRUK yönünü (burun = −ham Y), ham Z'nin
+ *        AŞAĞIYI gösterdiğini kanıtlar; sensör sağ-el kuralıyla ham X =
+ *        gövde SOL'u. Eski [V3] FLIP_X dönüşümü (ax, −ay, −az) bu
+ *        montajda YANLIŞTI: burun-yukarıda P>0 yerine R değişiyordu
+ *        (R=+33.75, P=0.85 — iki ölçümde aynı imza). Doğru dönüşüm T1
+ *        (X↔Y swap + Z negate, det=+1, düzgün): gövde X=sensör Y,
+ *        gövde Y=sensör X, gövde Z=−sensör Z. T1 ile: düz kartta R≈0,
+ *        P≈0; burun-yukarı → P>0 (doküman beklentisi ARTIK tutar);
+ *        sağa yatış → R>0. [V4] FLIP belirsizliği çözüldü →
+ *        IMU_FLIP_AXIS_X kaldırıldı, ALT_flipY dosyası gereksizleşti.
+ *        EEPROM kalibrasyonu (CALIB_VERSION=5) GEÇERLİ — 'k' gerekmez
+ *        (işaret-simetrik kalibrasyon, kullanım noktasında dönüşüm).
+ *   [SB3] KESİN HATA — MIX_ROLL +1 → −1. Eski +1 işareti T1 çerçevesinde
+ *        roll döngüsünde POZİTİF geri besleme üretiyordu (uR>0 → sol
+ *        motorlar azalır → sağ taraf yükselir → gx_t<0 → PID hatayı
+ *        BÜYÜTÜR = kararsız). MIX_ROLL=−1 ile: p<0 → sol motorlar artar
+ *        → sağa yatış → gx_t>0 → negatif geri besleme = stabil. Stick
+ *        yönü doğal. (MIX_PITCH=+1 T1'de zaten stabil; MIX_YAW=−1 değil,
+ *        yaw yöntemi tezgâhta DONANIMDA DOĞRULANMALI.)
+ *   [SB4] GEREKLİ — verifyOneAxisImpl eksen remap: T1 ile gövde X gyro
+ *        = sensör Y gyro olduğundan 'x' testi artık readFloatGyroY,
+ *        'y' testi readFloatGyroX kullanır; [V3] negasyon bloğu
+ *        KALDIRILDI (T1'de x/y işaret negasyonu yok, yalnız swap+Z).
+ *        Yeni test tanımı: 'x' = roll (sol/sağ yatırma), 'y' = pitch
+ *        (burun kaldırma/indirme).
+ *   FPV/SBUS/protokol/EEPROM/akım sınırlayıcı: DEĞİŞMEDİ.
  *
  *  V5.11.0 → V5.11.1 düzeltmesi (SBUS giriş pedi taşıma — D2 → D3):
  *   [SB1] DEĞİŞİKLİK — RC_SBUS_PIN 43 (D2) → 44 (D3, UART0 RX pedi).
@@ -502,7 +535,7 @@ static const uint8_t  PWM_BITS = 14;
 static const int MIN_US = 1000, MAX_US = 2000, HOVER_US = 1480, TEST_US = 1200;
 static const uint32_t PWM_PERIOD_US = 1000000UL / PWM_HZ;
 static const unsigned long ESC_ARM_HOLD_MS = 3000;
-static const int MIX_ROLL = 1, MIX_PITCH = 1, MIX_YAW = 1;
+static const int MIX_ROLL = -1, MIX_PITCH = 1, MIX_YAW = 1;  // [SB3] roll: T1 cercevesinde negatif geri besleme icin -1
 
 // ═════════════════ ESP-NOW ═════════════════
 static uint8_t groundMac[6] = {0x24,0x6F,0x28,0xAA,0xBB,0xCC}; // ← DEĞİŞTİR!
@@ -657,7 +690,7 @@ static const uint8_t CALIB_VERSION = 5;
 // Sürüm sabiti (standart md.4): başlık, setup mesajı ve raporla AYNI olmalı.
 // [FP6] V5.10.0: FPV modu eklendi; gömülü arayüz PC-KONSOL V1.2.0.
 // [V3] V5.10.2: çip-aşağı montaj için IMU eksen dönüşümü eklendi.
-static const char FW_VERSION[] = "FLY V5.11.1";   // [SB1] SBUS pedi D2→D3
+static const char FW_VERSION[] = "FLY V5.11.2";   // [SB2] IMU 90° yaw dönüşümü + [SB3] MIX_ROLL=-1 + [SB4] test eksen remap
 
 // [R1] Arduino IDE, otomatik ürettiği fonksiyon prototiplerini İLK
 // fonksiyon tanımından önceye ekler. Fonksiyon imzasında kullanılan
@@ -671,39 +704,36 @@ struct ScaleTestResult { bool ok; float scale; const char* name; float err; cons
 // prototipleri struct'tan ÖNCEYE ekledi → "'ScaleTestResult' does not name
 // a type". Düzeltme: struct tanımı [V3] bloğundan ÖNCEYE taşındı (kod
 // davranışı değişmedi; yalnızca tanım sırası).
-// ═══════════════ [V3] IMU MONTAJ DÖNÜŞÜMÜ (çip-aşağı) ═══════════════
-// Kart gövdeye ÇİP-AŞAĞI monte. Sensör çerçevesi gövde çerçevesine şu
-// dönüşümle çevrilir (her ikisi de det=+1, YANİ DÜZGÜN dönüşüm —
+// ═══════════════════ [SB2] IMU MONTAJ DÖNÜŞÜMÜ (çip-aşağı + 90° yaw) ═══════════════════
+// Kart gövdeye ÇİP-AŞAĞI + gövde etrafında 90° YAW yatık monte (iki bağımsız
+// burun-yukarı ölçümüyle kanıtlandı: ham aX≈0, ham aY≈-0.53, aZ≈-0.85 →
+// ham X = gövde SOL'u, ham Y = KUYRUK, ham Z = AŞAĞI). Sensör çerçevesi
+// gövde çerçevesine şu dönüşümle (T1) çevrilir (det=+1, YANİ DÜZGÜN —
 // sağ-el oryantasyonu korunur, döngüler/pitch-roll-yaw kavramları bozulmaz):
-//   FLIP_X (IMU_FLIP_AXIS_X=1): çip X = gövde X korunur → (ax, -ay, -az)
-//   FLIP_Y (IMU_FLIP_AXIS_X=0): çip X = -gövde X         → (-ax, ay, -az)
-// Hangisinin doğru olduğu [V4]'teki burun-yukarı 'i' ölçümüyle seçilir.
+//   gövde X = sensör Y, gövde Y = sensör X, gövde Z = -sensör Z.
+// T1 ile beklenen imzalar: düz kart → R≈0, P≈0; burun-yukarı → P>0;
+// sağa yatış → R>0; 'i' burun-yukarı → ham aY NEGATİF (ayırt edici).
 // NOT: Dönüşüm KULLANIM noktalarında (normalize edilmiş değerler üzerinde)
 // uygulanır; kalibrasyon sabitleri (offAx..scaleAz, biasGx..biasGz) ham
 // sensör uzayında olduğundan ve işaret-simetrik hesaplandığından
 // EEPROM kalibrasyonu GEÇERLİ kalır ('k' yeniden gerekmez).
 #define IMU_MOUNT_Z_DOWN 1
-#define IMU_FLIP_AXIS_X  1   // [V4] 1: FLIP_X (varsayılan); 0: FLIP_Y (ALT dosya)
 static inline void imuMountTransformAccel(float &ax, float &ay, float &az) {
 #if IMU_MOUNT_Z_DOWN
-  az = -az;
-#if IMU_FLIP_AXIS_X
-  ay = -ay;
-#else
-  ax = -ax;
-#endif
+  float t = ax;
+  ax = ay;    // gövde X = sensör Y
+  ay = t;     // gövde Y = sensör X
+  az = -az;   // gövde Z = -sensör Z (çip-aşağı)
 #else
   (void)ax; (void)ay; (void)az;
 #endif
 }
 static inline void imuMountTransformGyro(float &gx, float &gy, float &gz) {
 #if IMU_MOUNT_Z_DOWN
-  gz = -gz;
-#if IMU_FLIP_AXIS_X
-  gy = -gy;
-#else
-  gx = -gx;
-#endif
+  float t = gx;
+  gx = gy;    // gövde X gyro = sensör Y gyro
+  gy = t;     // gövde Y gyro = sensör X gyro
+  gz = -gz;   // gövde Z gyro = -sensör Z gyro
 #else
   (void)gx; (void)gy; (void)gz;
 #endif
@@ -1282,7 +1312,7 @@ static bool computeAngles(float* angX, float* angY) {
   float ax = (imu.readFloatAccelX() - offAx) / scaleAx;
   float ay = (imu.readFloatAccelY() - offAy) / scaleAy;
   float az = (imu.readFloatAccelZ() - offAz) / scaleAz;
-  imuMountTransformAccel(ax, ay, az);   // [V3] çip-aşağı montaj dönüşümü
+  imuMountTransformAccel(ax, ay, az);   // [SB2] montaj dönüşümü (çip-aşağı + 90° yaw)
   if (imu.nonSuccessCounter != nsc0) return false;
   if (!isfinite(ax) || !isfinite(ay) || !isfinite(az)) return false;
   if (angX) *angX = atan2f(ay, az) * (180.0f/PI);
@@ -1332,17 +1362,11 @@ static ScaleTestResult verifyOneAxisImpl(char axis) {
     // (computeAngles içi) öncesi/sonrası nonSuccessCounter karşılaştırılır;
     // I2C hatası da NaN/Inf gibi bozuk örnek sayılır.
     uint16_t nsc0 = imu.nonSuccessCounter;
-    float rate = (axis=='x') ? imu.readFloatGyroX()-biasGx : imu.readFloatGyroY()-biasGy;
-#if IMU_MOUNT_Z_DOWN
-    // [V3] Çip-aşağı montajda döndürülen eksenin gyro işareti ters:
-    // FLIP_X'te gy neglenir (Y testi), FLIP_Y'de gx neglenir (X testi).
-    // (Test 'y' için ivme tarafı computeAngles üzerinden zaten düzelir.)
-#if IMU_FLIP_AXIS_X
-    if (axis=='y') rate = -rate;
-#else
-    if (axis=='x') rate = -rate;
-#endif
-#endif
+    // [SB4] T1 dönüşümüyle gövde X gyro = sensör Y gyro, gövde Y gyro =
+    // sensör X gyro → eksen remap: 'x' testi = ROLL (sol/sağ yatırma,
+    // readFloatGyroY), 'y' testi = PITCH (burun kaldırma, readFloatGyroX).
+    // T1'de x/y işaret negasyonu YOK (yalnız swap + Z negate).
+    float rate = (axis=='x') ? imu.readFloatGyroY()-biasGy : imu.readFloatGyroX()-biasGx;
     float angX, angY;
     bool angOk = computeAngles(&angX, &angY);
     bool i2cErr = (imu.nonSuccessCounter != nsc0);
@@ -1693,7 +1717,7 @@ static bool readImu(float dt) {
   float rgy=(rawGy-biasGy)*gyroScaleDps;
   float rgz=(rawGz-biasGz)*gyroScaleDps;
 
-  // [V3] Çip-aşağı montaj: sensör değerleri gövde çerçevesine çevrilir.
+  // [SB2] Çip-aşağı + 90° yaw montaj: sensör değerleri gövde çerçevesine çevrilir (T1: swap+Z).
   // Negasyon büyüklüğü değiştirmez → 16g/2000dps fiziksel aralık filtresi
   // ([P2]) ve stuck kontrolu etkilenmez. aWz=((az/g0)-1)*... hesabı bu
   // noktadan SONRA gelir → az artık gövde-Z doğrultusunda → velZ/altEst
@@ -2863,16 +2887,10 @@ void setup() {
   // [L1] akım bütçesi bilgilendirmesi
   Serial.printf("[L1] Batarya akim sinirlayici AKTIF: %dmAh x %dC = %.0fA tavan (motor tahmini %.0fA)\n",
                 BAT_CAPACITY_MAH, BAT_C_RATING, BAT_I_MAX_A, MOTOR_I_FULL_A);
-  // [V3] Aktif montaj dönüşümü bilgilendirmesi (teşhis karışıklığını önler:
+  // [SB2] Aktif montaj dönüşümü bilgilendirmesi (teşhis karışıklığını önler:
   // 'i' HAM değer basar — aZ düz kartta -1g GÖRÜNÜR; dönüşmüş değerler
   // m=/TEL satırlarındadır).
-  Serial.println(F("[V3] IMU montaj donusumu AKTIF: cip-asagi"
-#if IMU_FLIP_AXIS_X
-                   ", FLIP_X (burun-yukari i -> ham aX NEGATIF olmali)"
-#else
-                   ", FLIP_Y (burun-yukari i -> ham aX POZITIF olmali)"
-#endif
-                   ));
+  Serial.println(F("[SB2] IMU montaj donusumu AKTIF: cip-asagi + 90 derece yaw (burun-yukari i -> ham aY NEGATIF olmali; m= satirinda P>0 olmali)"));
 #endif
 
   if (!loadCalibFromEEPROM()) {
