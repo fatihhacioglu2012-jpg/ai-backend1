@@ -1,6 +1,37 @@
 /*
  * ═══════════════════════════════════════════════════════════════════
- *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.11.2]
+ *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.12.0]
+ *
+ *  V5.11.2 → V5.12.0 (YENİ ÖZELLİK — kullanıcı talebi: FPV'de ARM/DISARM
+ *  PC'den, kumanda yalnız kontrol; kumanda yolunda gyro testi zorunluluğu
+ *  kaldırma):
+ *   [K1] EKLEME — FPV modunda ARM/DISARM artık WEB'den (PC/telefon):
+ *        /api/cmd CMD_ARM(3)/CMD_DISARM(4) FPV'de de kabul edilir (409
+ *        istisna listesi: KILL + ARM + DISARM). FPV ARM güvenlik şartları
+ *        (handleCmd içinde): SBUS linki CANLI (sbusRxOK) VE SBUS gaz
+ *        boşta (rcThrottle(rcCh[3-1]) ≤ ARM_MAX_THR) — web paketinin
+ *        gaz alanı değil GERÇEK kumanda gazı denetlenir. DISARM'da ek
+ *        şart YOK (her zaman kabul — her an durdurma hakkı). Uçurtma
+ *        yok: applyRx'teki kalibOk/killLatched/escReady/tilt şartları
+ *        aynen geçerli. Web arayüzü: Uçuş sekmesi ARM/DISARM butonları
+ *        FPV'de kilitten çıkarıldı + FPV sekmesine ARM/DISARM butonları
+ *        eklendi (PC-KONSOL V1.3.0; FPV'de ön-koşul listesi ver=1'i
+ *        istemez, gaz kontrolü SBUS CH3'ten yapılır).
+ *   [K2] DEĞİŞİKLİK — CH5 ARM/DISARM kenarı KALDIRILDI (kumanda artık
+ *        ARM/DISARM ÜRETMEZ; yalnız CH1-CH4 kontrol + CH6 KALKIŞ/İNİŞ
+ *        kalır). rcSwitchCmd'de CH5 bloğu, prevCh5State ve RC_CH_ARM
+ *        sabiti silindi; CH6 kenar algılama aynen korundu. DISARM
+ *        güvenlik ağı: FPV'de DISARM web'den her an (K1).
+ *   [K3] GÜVENLİK GEVŞETME (yalnız FPV yolu, kullanıcı talebi) — ARM için
+ *        'g' (gyro scale doğrulama, 'x'+'y' eksen testleri) zorunluluğu
+ *        FPV modunda KALDIRILDI: applyRx ARM kapısı 'gyroScaleVerified'
+ *        şartını yalnız FPV DIŞINDA uygular; FPV'de calibOk yine ZORUNLU
+ *        (ivme kalibrasyonu olmadan ARM yok) + log uyarısı basılır.
+ *        NORMAL (web) modda 'g' zorunluluğu AYNEN KORUNDU. UYARI: gyro
+ *        scale doğrulanmadan uçuş — scale hatalıysa dönme tepkileri
+ *        orantısız olabilir; X testi temiz tekrarı yine tavsiye edilir.
+ *   Failsafe, protokol, EEPROM (CALIB_VERSION=5), [L1] sınırlayıcı,
+ *   [SB2]/[SB3]/[SB4]: DEĞİŞMEDİ.
  *
  *  V5.11.1 → V5.11.2 düzeltmesi (IMU montaj dönüşümü + mixer işareti +
  *  test eksen remap; iki bağımsız burun-yukarı ham IMU ölçümüyle kanıtlandı):
@@ -526,8 +557,7 @@ static const uint16_t RC_MIN_RAW     = 172;   // SBUS alt sınır
 static const uint16_t RC_MAX_RAW     = 1811;  // SBUS üst sınır
 static const uint16_t RC_THR_LOW     = 400;   // gaz çubuğu altında throttle=1000 (ARM ≤1030 güvencesi)
 static const uint32_t RC_STALE_MS    = 500;   // çerçeve gelmezse besleme durur → mevcut RC_TIMEOUT devreye girer [FP4]
-static const int      RC_CH_ARM      = 5;     // CH5: ARM(>1500)/DISARM(≤1500)  [FP3]
-static const int      RC_CH_AUX      = 6;     // CH6: KALKIŞ(>1500)/nötr/İNİŞ(<1200) [FP3]
+static const int      RC_CH_AUX      = 6;     // CH6: KALKIŞ(>1500)/nötr/İNİŞ(<1200) [FP3]; CH5 artık kullanılmıyor [K2]
 
 // ═════════════════ PWM ═════════════════
 static const uint32_t PWM_HZ = 50;
@@ -651,8 +681,7 @@ static uint32_t  rcFrameCount  = 0;     // link kalitesi göstergesi (~70/sn)
 static uint16_t  rcSeq         = 1;     // RC paket seq sayacı (0 ASLA) [FP3]
 static uint8_t   sbusBuf[25];           // çerçeve tamponu
 static uint8_t   sbusIdx       = 0;     // çerçeve içindeki konum
-static int8_t    prevCh5State  = -1;    // kenar algılama: -1 bilinmiyor (ilk çerçeve komut üretmez [FP2])
-static int8_t    prevCh6State  = -1;    // -1 bilinmiyor, 0 İNİŞ, 1 nötr, 2 KALKIŞ
+static int8_t    prevCh6State  = -1;    // kenar algılama: -1 bilinmiyor (ilk çerçeve komut üretmez [FP2]); 0 İNİŞ, 1 nötr, 2 KALKIŞ; CH5 kenarı [K2] ile kaldırıldı
 
 static float roll=0, pitch=0, yaw=0;
 static float gx=0, gy=0, gz=0, prevGx=0, prevGy=0, prevGz=0;
@@ -689,8 +718,9 @@ static const uint8_t CALIB_VERSION = 5;
 
 // Sürüm sabiti (standart md.4): başlık, setup mesajı ve raporla AYNI olmalı.
 // [FP6] V5.10.0: FPV modu eklendi; gömülü arayüz PC-KONSOL V1.2.0.
+// [K1-K3] V5.12.0: FPV'de ARM/DISARM web'den; CH5 kenarı kaldırıldı; FPV ARM'da gyro testi serbest.
 // [V3] V5.10.2: çip-aşağı montaj için IMU eksen dönüşümü eklendi.
-static const char FW_VERSION[] = "FLY V5.11.2";   // [SB2] IMU 90° yaw dönüşümü + [SB3] MIX_ROLL=-1 + [SB4] test eksen remap
+static const char FW_VERSION[] = "FLY V5.12.0";   // [K1] FPV web ARM/DISARM + [K2] CH5 kaldırıldı + [K3] FPV gyro testi serbest
 
 // [R1] Arduino IDE, otomatik ürettiği fonksiyon prototiplerini İLK
 // fonksiyon tanımından önceye ekler. Fonksiyon imzasında kullanılan
@@ -2102,7 +2132,13 @@ static bool applyRx(unsigned long now, const ControlPacket &pkt) {
   }
   if (pkt.cmd == CMD_ARM && !armed) {
     if (!calibOk)           { Serial.println(F("ARM: kalib yok")); return true; }
-    if (!gyroScaleVerified) { Serial.println(F("ARM: gyro scale dogrulanmadi")); return true; }
+    // [K3] Gyro scale doğrulama ('g') zorunluluğu YALNIZ FPV modunda
+    // kaldırıldı (kullanıcı talebi); kalibOk hâlâ ZORUNLU. Normal (web)
+    // modda zorunluluk AYNEN korunur.
+    if (!gyroScaleVerified) {
+      if (!fpvMode) { Serial.println(F("ARM: gyro scale dogrulanmadi")); return true; }
+      Serial.println(F("[K3] FPV ARM: gyro scale dogrulamasi atlandi (yalniz FPV yolu)"));
+    }
     if (killLatched)        { Serial.println(F("ARM: kill latch")); return true; }
     if (!escReady)          { Serial.println(F("ARM: ESC hazir degil")); return true; }
     if (pkt.throttle > ARM_MAX_THR) { Serial.println(F("ARM: gaz sifir degil")); return true; }
@@ -2209,21 +2245,14 @@ static inline uint16_t rcThrottle(uint16_t raw) {
 }
 
 // [FP3] Anahtar → komut kenar algılama. Dönüş: CMD_* veya -1 (komut yok).
-// CH5 (RC_CH_ARM): >1500 → ARM(3), değilse DISARM(4) — kenarda bir kez.
+// [K2] CH5 ARM/DISARM kenarı KALDIRILDI — ARM/DISARM artık yalnız web'den
+// ([K1]); kumanda yalnız kontrol (CH1-CH4) + CH6 KALKIŞ/İNİŞ üretir.
 // CH6 (RC_CH_AUX): >1500 → KALKIŞ(1), <1200 → İNİŞ(2), arası nötr —
 // kenarda bir kez; nötre dönüş komut üretmez.
-// prevCh*State==-1 (FPV moduna girişte set edilir) İLK çerçevede komut
-// üretmez → güç açılışında kazara ARM/KALKIŞ koruması [FP2].
+// prevCh6State==-1 (FPV moduna girişte set edilir) İLK çerçevede komut
+// üretmez → güç açılışında kazara KALKIŞ/İNİŞ koruması [FP2].
 static int8_t rcSwitchCmd() {
   int8_t cmd = -1;
-
-  int8_t s5 = (rcCh[RC_CH_ARM - 1] > 1500) ? 1 : 0;
-  if (s5 != prevCh5State) {
-    if (prevCh5State != -1) {
-      cmd = s5 ? CMD_ARM : CMD_DISARM;
-    }
-    prevCh5State = s5;
-  }
 
   int8_t s6;
   if      (rcCh[RC_CH_AUX - 1] > 1500) s6 = 2;   // KALKIŞ
@@ -2389,16 +2418,20 @@ static volatile char webDiagChar=0;           // [AP3] yalniz s/t/i/u
 
 static uint16_t webNextSeq() { if (++webSeq>65530) webSeq=10000; return webSeq; }
 
-// [AP5][AP6][AP7][AP8][FP6] Gomulu arayuz: PC-KONSOL V1.2.0
+// [AP5][AP6][AP7][AP8][FP6] Gomulu arayuz: PC-KONSOL V1.3.0
 // V1.2.0 degisiklikleri ([FP6]): + "FPV" sekmesi (yalnizca telemetri + RC
 // link rozetleri + CH1..CH6 ham barlari + mod gecis dugmeleri), header'da
 // FPV rozeti, SSS + donanim tablolarina FPV/RC alici satirlari, FPV modunda
 // heartbeat + web watchdog + sendCmd sessizlestirme, ARM butonu fpv'de
 // kilitli. Slider'lar FPV sekmesinde YOK; kontrol yolu degismedi.
+// V1.3.0 degisiklikleri ([K1]): FPV'de ARM/DISARM kilidi KALDIRILDI —
+// Ucus sekmesi ARM/DISARM butonlari FPV'de de aktif + FPV sekmesine
+// ARM/DISARM butonlari eklendi; FPV'de on-kosul listesi ver=1 istemez
+// ([K3]) ve gaz kontrolu SBUS CH3'ten yapilir; CH5 bar etiketi "bos" [K2].
 static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 <html lang="tr"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PC-KONSOL V1.2.0 — FLY</title><style>
+<title>PC-KONSOL V1.3.0 — FLY</title><style>
 :root{--bg:#0f1216;--p:#181d24;--p2:#1f2630;--ln:#2b3542;--tx:#d7e0ea;--dm:#8a99ab;--ok:#37c26a;--wa:#e0a83a;--er:#e04b4b;--ac:#3aa0e0}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 "Segoe UI",Arial,sans-serif}
 header{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--p);border-bottom:1px solid var(--ln);flex-wrap:wrap}
@@ -2431,7 +2464,7 @@ li.pss{color:var(--ok)}li.fal{color:var(--er)}
 td,th{border:1px solid var(--ln);padding:5px 8px;text-align:left}th{background:var(--p2);color:var(--ac)}
 .h{color:var(--dm);font-size:12px;margin:6px 0}code{background:var(--p2);padding:1px 5px;border-radius:4px;font-size:12px}
 </style></head><body>
-<header><h1>PC-KONSOL V1.2.0</h1>
+<header><h1>PC-KONSOL V1.3.0</h1>
 <span class="bd" id="bArm">arm=—</span><span class="bd" id="bKill">KİLİT KAPALI</span>
 <span class="bd" id="bFw">FW: ?</span><span class="bd" id="bBat">bat=?</span><span class="bd" id="bWeb">akis=?</span>
 <span class="bd" id="bFpv" style="display:none;background:var(--wa);border-color:var(--wa);color:#0f1216">FPV AKTİF</span></header>
@@ -2475,8 +2508,9 @@ td,th{border:1px solid var(--ln);padding:5px 8px;text-align:left}th{background:v
 </div>
 <div class="tab" id="p">
 <div class="pn"><h2>FPV Modu — Kumanda Kontrolü (SBUS)</h2>
-<div class="h">FPV modunda <b>tek kontrol kaynağı kumandadır</b>: web slider'ları, heartbeat ve USB 'W' komutları devre dışıdır. <b>PANİK butonu (Uçuş sekmesi) çalışmaya devam eder — tek istisna.</b> Acil durdurma: <b>CH5 aşağı = DISARM</b>. Failsafe değişmedi: sinyal kesilirse ~500 ms içinde emniyete girer.</div>
+<div class="h">FPV modunda <b>kontrol kumandadır</b> (CH1–CH4 + CH6 KALKIŞ/İNİŞ): web slider'ları, heartbeat ve USB 'W' komutları devre dışıdır. <b>ARM/DISARM PC'den verilir</b> (aşağıdaki butonlar veya Uçuş sekmesi) [K1]. <b>PANİK butonu (Uçuş sekmesi) çalışmaya devam eder.</b> Failsafe değişmedi: sinyal kesilirse ~500 ms içinde emniyete girer. ARM şartları: SBUS canlı, kumanda gazı boşta, kart düz, KİLİT kapalı.</div>
 <div class="row"><button id="fpvOn" class="pri">FPV MODUNA GEÇ</button><button id="fpvOff" disabled>FPV MODUNDAN ÇIK</button></div>
+<div class="row"><button id="fpvArm" class="pri" disabled>ARM</button><button id="fpvDisarm" disabled>DISARM</button></div>
 <div class="h">ARM aktifken geçiş reddedilir (önce DISARM). Mod EEPROM'a yazılmaz; her açılışta FPV kapalı başlar.</div>
 </div>
 <div class="pn"><h2>RC Bağlantı</h2><div class="gr">
@@ -2493,7 +2527,7 @@ td,th{border:1px solid var(--ln);padding:5px 8px;text-align:left}th{background:v
 <div class="sl"><label>CH2 · Pitch <b id="vC2">—</b></label><div class="bar"><div class="fill" id="bC2"></div></div></div>
 <div class="sl"><label>CH3 · Gaz <b id="vC3">—</b></label><div class="bar"><div class="fill" id="bC3"></div></div></div>
 <div class="sl"><label>CH4 · Yaw <b id="vC4">—</b></label><div class="bar"><div class="fill" id="bC4"></div></div></div>
-<div class="sl"><label>CH5 · ARM/DISARM <b id="vC5">—</b></label><div class="bar"><div class="fill" id="bC5"></div></div></div>
+<div class="sl"><label>CH5 · (boş — ARM web'den [K2]) <b id="vC5">—</b></label><div class="bar"><div class="fill" id="bC5"></div></div></div>
 <div class="sl"><label>CH6 · KALKIŞ/NÖTR/İNİŞ <b id="vC6">—</b></label><div class="bar"><div class="fill" id="bC6"></div></div></div>
 </div>
 <div class="pn"><h2>Seri İzleme</h2><div class="h">Seri monitörde <b>r</b> komutu: CH1..CH8 ham değerleri + FAILSAFE/LOST bayrakları + çerçeve sayacı (~70/sn). DISARM'da da çalışır — kumanda kablolamasını pervanesiz doğrulamak için kullanın.</div></div>
@@ -2579,6 +2613,9 @@ function render(){if(!tel)return;
   const fp=(tel.fpv===1);
   const bF=$("bFpv");bF.style.display=fp?"":"none";
   $("fpvOn").disabled=fp;$("fpvOff").disabled=!fp;
+  /* [K1] FPV sekmesi ARM/DISARM */
+  $("fpvArm").disabled=!(fp&&fresh()&&tel.cal===1&&tel.kill===0&&!tel.arm);
+  $("fpvDisarm").disabled=!fp;
   if(tel.rcc){const rc=tel.rcc;
     for(let i=1;i<=6;i++){const v=rc[i-1];
       $("vC"+i).textContent=(v==null)?"—":v;
@@ -2592,14 +2629,17 @@ function render(){if(!tel)return;
   $("vF2").textContent=FAULTS[tel.fault]||tel.fault;sc("cF2",tel.fault?"er":"");
   pre();}
 function fresh(){return tel&&(Date.now()-lastOk)<600;}
-function pre(){const it=[["Telemetri taze",fresh()],
-  ["cal=1",fresh()&&tel.cal===1],["ver=1",fresh()&&tel.ver===1],
+function pre(){const fpv=tel&&tel.fpv===1;
+  const thrOK=fpv?(tel.rcc&&tel.rcc[2]!=null&&tel.rcc[2]<=400):(ctrl.thr<=1030);
+  const it=[["Telemetri taze",fresh()],
+  ["cal=1",fresh()&&tel.cal===1],
   ["fault≠KALIB",fresh()&&tel.fault!==10],["KİLİT kapalı",tel&&tel.kill===0],
-  ["Gaz ≤1030",ctrl.thr<=1030],["Kart düz ≤12°",fresh()&&Math.abs(tel.R)<=12&&Math.abs(tel.P)<=12]];
+  [fpv?"SBUS Gaz boşta (CH3≤400)":"Gaz ≤1030",thrOK],["Kart düz ≤12°",fresh()&&Math.abs(tel.R)<=12&&Math.abs(tel.P)<=12]];
+  if(!fpv)it.splice(1,0,["ver=1 ('g')",fresh()&&tel.ver===1]); /* [K3] FPV'de ver şartı yok */
   const u=$("pc");u.innerHTML="";let ok=true;
   it.forEach(x=>{const li=document.createElement("li");li.textContent=x[1]?"✔ "+x[0]:"✘ "+x[0];
   li.className=x[1]?"pss":"fal";if(!x[1])ok=false;u.appendChild(li);});
-  $("bA").disabled=!(ok&&fresh()&&tel&&!tel.arm)||(tel&&tel.fpv);
+  $("bA").disabled=!(ok&&fresh()&&tel&&!tel.arm); /* [K1] FPV kilidi kaldırıldı */
   $("bD").disabled=false;
   $("bU").disabled=!tel.kill;
   document.querySelectorAll(".mt").forEach(b=>b.disabled=!(tel&&!tel.arm&&$("pr").checked&&fresh()));}
@@ -2633,6 +2673,9 @@ $("fpvOn").addEventListener("click",()=>{
   if(!confirm("FPV moduna geçilsin mi?\n\n- Kontrol kumandaya (SBUS) geçer\n- Web slider/heartbeat durur\n- PANİK butonu çalışır (tek istisna)\n- Acil: CH5 aşağı = DISARM"))return;
   fpvToggle(true);});
 $("fpvOff").addEventListener("click",()=>fpvToggle(false));
+/* [K1] FPV ARM/DISARM — sunucu gerçek SBUS gazını denetler */
+$("fpvArm").addEventListener("click",()=>api("cmd=3&thr=1000"));
+$("fpvDisarm").addEventListener("click",()=>api("cmd=4&thr=1000&ks=1"));
 document.querySelectorAll("nav button").forEach(b=>b.addEventListener("click",()=>{
   document.querySelectorAll("nav button").forEach(x=>x.classList.remove("act"));
   document.querySelectorAll(".tab").forEach(x=>x.classList.remove("act"));
@@ -2682,10 +2725,27 @@ static void handleCmd() {
   // İSTİSNA: KILL (cmd=5) — "KILL=web PANİK butonu (değişmez)" kararı
   // korunur; acil stop her modda calisir. Kilidi Ac (ks=0) FPV'de kapalidir:
   // once FPV'den cikin (ARM'liyken cikis da reddedilir), sonra Kilidi Ac.
-  if (fpvMode && cmd != CMD_KILL) {
+  // [K1] FPV'de ARM/DISARM artık web'den kabul edilir (KILL istisnasına
+  // eklenen ikinci ve üçüncü istisna). Diğer kontrol komutları 409 [FP5].
+  if (fpvMode && cmd != CMD_KILL && cmd != CMD_ARM && cmd != CMD_DISARM) {
     server.send(409,"application/json",
-      "{\"ok\":0,\"err\":\"FPV aktif — kontrol kumandada (SBUS); yalniz PANIK/KILL\"}");
+      "{\"ok\":0,\"err\":\"FPV aktif — kontrol kumandada (SBUS); yalniz PANIK/KILL/ARM/DISARM [K1]\"}");
     return;
+  }
+  // [K1] FPV ARM güvenliği: web paketinin gaz alanı değil GERÇEK SBUS
+  // gazı denetlenir. ARM için SBUS linki CANLI olmalı ve kumanda gazı
+  // boşta olmalı (yoksa ARM anında yüksek gazla motorları döndürür).
+  if (fpvMode && cmd == CMD_ARM) {
+    if (!sbusRxOK) {
+      server.send(400,"application/json",
+        "{\"ok\":0,\"err\":\"FPV ARM: SBUS linki yok — once kumandayi ac\"}");
+      return;
+    }
+    if (rcThrottle(rcCh[2]) > ARM_MAX_THR) {
+      server.send(400,"application/json",
+        "{\"ok\":0,\"err\":\"FPV ARM: SBUS gaz bosta degil (CH3'u asagi indir)\"}");
+      return;
+    }
   }
   int thr=webClamp(server.arg("thr"),1000,2000,1000);
   int r  =webClamp(server.arg("roll"),-1000,1000,0);
@@ -2711,7 +2771,7 @@ static void handleCmd() {
 // her acilista false. ARM'liyken gecis HER YONE reddedilir (409) —
 // ucusta kontrol kaynagi degismez. KILL latch aktifken giris de reddedilir
 // (FPV icinde Kilidi Ac yolu yok; kilit web yoluyla ancak FPV disinda acilir).
-// Geciste kenar algilayicilar sifirlanir (prevCh5State=prevCh6State=-1,
+// Geciste kenar algilayici sifirlanir (prevCh6State=-1 [K2: CH5 kaldirildi],
 // rcSeq=1): ilk cerceve komut uretmez → guc acilisi / mod gecisi kazara
 // ARM/KALKIS korumasi [FP2]; applyRx yeni RC seq oturumuyla baslar.
 static void handleFpv() {
@@ -2734,7 +2794,7 @@ static void handleFpv() {
   fpvMode = on;
   if (fpvMode) {
     sbusRxOK = false;                       // taze cerceve gelene kadar besleme yok
-    prevCh5State = -1; prevCh6State = -1;   // [FP2] ilk cerceve komut uretmez
+    prevCh6State = -1;                      // [FP2] ilk cerceve komut uretmez ([K2]: CH5 kenari kaldirildi)
     rcSeq = 1;                              // [FP2] yeni RC seq oturumu
     Serial.println(F("FPV: mod ACIK — kontrol kaynagi SBUS [FP2][FP5]"));
   } else {
@@ -2788,7 +2848,7 @@ static void webApiSetup() {
   server.on("/api/cmd", handleCmd);
   server.on("/api/fpv", handleFpv);          // [FP2]
   server.begin();
-  Serial.println(F("Web: http://192.168.4.1  (PC-KONSOL V1.2.0, AP: FLY-KONSOL)"));
+  Serial.println(F("Web: http://192.168.4.1  (PC-KONSOL V1.3.0, AP: FLY-KONSOL)"));
 }
 
 // ============ SERIAL ============
@@ -2998,8 +3058,9 @@ void setup() {
   Serial.println(F("Komutlar: 1-4|s|k|b|g|x|y|i|u|c|t|r|W"));
   Serial.println(F("PC-KONSOL: 'W cmd,roll,pitch,yaw,thr,kill,seq' satiri aktif"));
   Serial.println(F("Ilk kullanim: 'i' → 'u' → 'g'"));
-  Serial.println(F("ARM oncesi 'g' ZORUNLU"));
+  Serial.println(F("ARM oncesi 'g' ZORUNLU (yalniz NORMAL mod; FPV'de serbest [K3])"));
   Serial.println(F("FPV: 'r' ile SBUS kanal izle; mod gecisi web FPV sekmesinde"));
+  Serial.println(F("FPV ARM/DISARM web'den [K1]; CH5 kenari yok [K2]; FPV ARM'da gyro testi serbest [K3]"));
 }
 
 // ═════════════════ LOOP ═════════════════
