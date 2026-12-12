@@ -1,6 +1,6 @@
 /*
  * ═══════════════════════════════════════════════════════════════════
- *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.10.2]
+ *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.10.3]
  *
  *  V5.10.1 → V5.10.2 düzeltmesi (çip-AŞAĞI montaj için IMU eksen dönüşümü;
  *  kart mekanik olarak çevrilemediği için düzeltme KOD tarafında yapıldı):
@@ -23,6 +23,12 @@
  *        YUKARI kaldır + 'i' → ham aX işareti: NEGATİF → FLIP_AXIS_X=1
  *        (varsayılan dosya), POZİTİF → FLIP_AXIS_X=0 (ALT_flipY dosyası).
  *        Post-flash kontrol: düz kartta R≈0, P≈0; burun-yukarıda P>0.
+ *
+ *   [V5] KESİN HATA — IDE derlemesi: "'ScaleTestResult' does not name a
+ *        type". [R1] yeniden: [V3] fonksiyonları ScaleTestResult'tan ÖNCE
+ *        tanımlanmıştı; Arduino prototipleri ilk fonksiyondan önceye eklediği
+ *        için prototipler struct'tan önce düştü. Düzeltme: struct tanımı
+ *        [V3] bloğundan ÖNCEYE taşındı; davranış değişmedi (V5.10.3).
  *
  *  V5.10.0 → V5.10.1 düzeltmesi (V5.10.0 TAM DENETİM turu; 10 adımlı
  *  protokol; tek mantık bulgusu yamalandı, diğer bulgular raporda):
@@ -617,8 +623,20 @@ static const uint8_t CALIB_VERSION = 5;
 // Sürüm sabiti (standart md.4): başlık, setup mesajı ve raporla AYNI olmalı.
 // [FP6] V5.10.0: FPV modu eklendi; gömülü arayüz PC-KONSOL V1.2.0.
 // [V3] V5.10.2: çip-aşağı montaj için IMU eksen dönüşümü eklendi.
-static const char FW_VERSION[] = "FLY V5.10.2";
+static const char FW_VERSION[] = "FLY V5.10.3";
 
+// [R1] Arduino IDE, otomatik ürettiği fonksiyon prototiplerini İLK
+// fonksiyon tanımından önceye ekler. Fonksiyon imzasında kullanılan
+// kullanıcı tanımlı tiplerin tanımı bu noktadan önce olmalıdır
+// (aksi halde "does not name a type" derleme hatası oluşur).
+struct ScaleTestResult { bool ok; float scale; const char* name; float err; const char* reason; };
+
+// [V5] KESİN HATA (IDE derlemesiyle kanıtlandı): V5.10.2'de [V3] dönüşüm
+// fonksiyonları bu struct'tan ÖNCE tanımlanmıştı → dosyanın ilk fonksiyonu
+// artık crc16 değil imuMountTransformAccel oldu → Arduino üretilen
+// prototipleri struct'tan ÖNCEYE ekledi → "'ScaleTestResult' does not name
+// a type". Düzeltme: struct tanımı [V3] bloğundan ÖNCEYE taşındı (kod
+// davranışı değişmedi; yalnızca tanım sırası).
 // ═══════════════ [V3] IMU MONTAJ DÖNÜŞÜMÜ (çip-aşağı) ═══════════════
 // Kart gövdeye ÇİP-AŞAĞI monte. Sensör çerçevesi gövde çerçevesine şu
 // dönüşümle çevrilir (her ikisi de det=+1, YANİ DÜZGÜN dönüşüm —
@@ -656,12 +674,6 @@ static inline void imuMountTransformGyro(float &gx, float &gy, float &gz) {
   (void)gx; (void)gy; (void)gz;
 #endif
 }
-
-// [R1] Arduino IDE, otomatik ürettiği fonksiyon prototiplerini İLK
-// fonksiyon tanımından önceye ekler. Fonksiyon imzasında kullanılan
-// kullanıcı tanımlı tiplerin tanımı bu noktadan önce olmalıdır
-// (aksi halde "does not name a type" derleme hatası oluşur).
-struct ScaleTestResult { bool ok; float scale; const char* name; float err; const char* reason; };
 
 // ═════════════════ YARDIMCILAR ═════════════════
 static uint16_t crc16(const uint8_t* d, size_t len) {
