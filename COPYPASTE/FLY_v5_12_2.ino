@@ -1,6 +1,20 @@
 /*
  * ═══════════════════════════════════════════════════════════════════
- *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.12.1]
+ *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.12.2]
+ *
+ *  V5.12.1 → V5.12.2 düzeltmesi (kullanıcı talebi: FPV'de web ARM hâlâ
+ *  uygulanmıyordu — ARM'ı engelleyen şart gevşetilecek):
+ *   [K5] KESİN BULGU — [K4] ile replay reddi giderilmişti; geri kalan
+ *        bloklayıcı applyRx ARM kapısındaki EĞİM şartıydı
+ *        (ARM_MAX_TILT=12°): kart test/montaj konumu ~35° yatık olduğundan
+ *        (telemetri R≈34.9°) "ARM: kart duz degil" reddi geliyordu.
+ *        ÇÖZÜM: eğim şartı YALNIZ NORMAL modda zorunlu; FPV'de KALDIRILDI
+ *        (kullanıcı talebi). FPV'de kalan şartlar: calibOk, killLatched
+ *        (PANİK), escReady, gaz boşta (ARM_MAX_THR) — bunlar her modda
+ *        zorunlu kalır (PANİK/failsafe güvenliği dokunulmaz). Normal mod
+ *        davranışı DEĞŞMEDİ. DİKKAT: FPV ARM eğik zeminde verilirse
+ *        açı-kontrolü "seviye" arar; pervanesiz test + gerçek uçuş
+ *        duruşunda 'i'→'u' kalibrasyonu önerilir.
  *
  *  V5.12.0 → V5.12.1 düzeltmesi (kullanıcı hatası bildirimi: FPV'de web
  *  ARM uygulanmıyordu — kumanda gazı motorları döndürmüyordu):
@@ -751,7 +765,7 @@ static const uint8_t CALIB_VERSION = 5;
 // [FP6] V5.10.0: FPV modu eklendi; gömülü arayüz PC-KONSOL V1.2.0.
 // [K1-K3] V5.12.0: FPV'de ARM/DISARM web'den; CH5 kenarı kaldırıldı; FPV ARM'da gyro testi serbest.
 // [V3] V5.10.2: çip-aşağı montaj için IMU eksen dönüşümü eklendi.
-static const char FW_VERSION[] = "FLY V5.12.1";   // [K4] FPV web ARM/DISARM/KILL SBUS akışına enjeksiyon (replay reddi giderildi)
+static const char FW_VERSION[] = "FLY V5.12.2";   // [K5] FPV ARM eğim şartı kaldırıldı (+ [K4] SBUS enjeksiyonu)
 
 // [R1] Arduino IDE, otomatik ürettiği fonksiyon prototiplerini İLK
 // fonksiyon tanımından önceye ekler. Fonksiyon imzasında kullanılan
@@ -2173,7 +2187,10 @@ static bool applyRx(unsigned long now, const ControlPacket &pkt) {
     if (killLatched)        { Serial.println(F("ARM: kill latch")); return true; }
     if (!escReady)          { Serial.println(F("ARM: ESC hazir degil")); return true; }
     if (pkt.throttle > ARM_MAX_THR) { Serial.println(F("ARM: gaz sifir degil")); return true; }
-    if (fabsf(roll) > ARM_MAX_TILT || fabsf(pitch) > ARM_MAX_TILT) {
+    // [K5] Eğim şartı (ARM_MAX_TILT) YALNIZ NORMAL modda; FPV'de KALDIRILDI
+    // (kullanıcı talebi: eğik montaj/test konumunda ARM engellenmesin).
+    // FPV'de kalan şartlar: calibOk, killLatched, escReady, gaz boşta.
+    if (!fpvMode && (fabsf(roll) > ARM_MAX_TILT || fabsf(pitch) > ARM_MAX_TILT)) {
       Serial.println(F("ARM: kart duz degil")); return true;
     }
     armed = true; failsafe = false; mode = MODE_MANUAL;
@@ -3130,7 +3147,7 @@ void setup() {
   Serial.println(F("Ilk kullanim: 'i' → 'u' → 'g'"));
   Serial.println(F("ARM oncesi 'g' ZORUNLU (yalniz NORMAL mod; FPV'de serbest [K3])"));
   Serial.println(F("FPV: 'r' ile SBUS kanal izle; mod gecisi web FPV sekmesinde"));
-  Serial.println(F("FPV ARM/DISARM web'den [K1][K4]; CH5 kenari yok [K2]; FPV ARM'da gyro testi serbest [K3]"));
+  Serial.println(F("FPV ARM/DISARM web'den [K1][K4]; CH5 kenari yok [K2]; FPV ARM'da gyro testi serbest [K3]; egim serbest [K5]"));
 }
 
 // ═════════════════ LOOP ═════════════════
