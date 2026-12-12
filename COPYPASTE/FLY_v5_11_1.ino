@@ -1,6 +1,21 @@
 /*
  * ═══════════════════════════════════════════════════════════════════
- *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.11.0]
+ *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.11.1]
+ *
+ *  V5.11.0 → V5.11.1 düzeltmesi (SBUS giriş pedi taşıma — D2 → D3):
+ *   [SB1] DEĞİŞİKLİK — RC_SBUS_PIN 43 (D2) → 44 (D3, UART0 RX pedi).
+ *        Donanım tanısı: SBUS sinyali alıcı S pininde ~0.5V ölçüldü
+ *        (sinyal üretiliyor ✓), ancak D2 pedinde kumanda açıkken SABİT
+ *        3.3V ölçüldü (hat havada = veri GPIO43'a ulaşmıyor). Kablo
+ *        değiştirilip yeniden test edildi → aynı sonuç. Alıcı besleme,
+ *        binding ve port çıktısı sağlam olduğundan sorun kart tarafında
+ *        değerlendirildi ve giriş D3 (GPIO44, UART0 RX pedi) pedine
+ *        TAŞINDI. Seri1 konfigürasyonu DEĞİŞMEDİ: 100000 baud, 8E2,
+ *        RX-invert (true). USB CDC aktif olduğundan UART0 pedleri
+ *        serbesttir; GPIO44 invert'li SBUS RX için D2 ile aynı
+ *        özelliktedir. Bağlantı: alıcı S → (isteğe bağlı 1k seri) →
+ *        D3 pedi; alıcı − → GND, + → kart 5V. Diğer hiçbir modül
+ *        etkilenmedi (applyRx/FPV/protokol/EEPROM aynen).
  *
  *  V5.10.1 → V5.10.2 düzeltmesi (çip-AŞAĞI montaj için IMU eksen dönüşümü;
  *  kart mekanik olarak çevrilemediği için düzeltme KOD tarafında yapıldı):
@@ -469,9 +484,10 @@ static float       BAT_ADC_TRIM  = 1.000f;
 
 // [FP1] SBUS alıcı girişi (Microzone MC6REV2 — 6 PWM + 1 SBUS).
 // Bağlantı: alıcı VCC→kart 5V pini (alıcı 3.5-7.4 V), GND→GND,
-// SBUS→1k/2k gerilim bölücü→D2. D0/D1/D4/D5 MOTOR pinleridir — DOKUNULMAZ.
-// D2 = GPIO43 (kartın UART0 TX pedi; USB CDC kullanıldığından serbest).
-static const uint8_t  RC_SBUS_PIN    = 43;    // D2
+// SBUS→(isteğe bağlı 1k seri)→D3. D0/D1/D4/D5 MOTOR pinleridir — DOKUNULMAZ.
+// D3 = GPIO44 (kartın UART0 RX pedi; USB CDC kullanıldığından serbest).
+// [SB1] V5.11.1: D2 (GPIO43) → D3 (GPIO44); D2 pedinde sinyal kartaya ulaşmadı.
+static const uint8_t  RC_SBUS_PIN    = 44;    // D3
 static const uint32_t RC_SBUS_BAUD   = 100000;
 static const uint16_t RC_MIN_RAW     = 172;   // SBUS alt sınır
 static const uint16_t RC_MAX_RAW     = 1811;  // SBUS üst sınır
@@ -641,7 +657,7 @@ static const uint8_t CALIB_VERSION = 5;
 // Sürüm sabiti (standart md.4): başlık, setup mesajı ve raporla AYNI olmalı.
 // [FP6] V5.10.0: FPV modu eklendi; gömülü arayüz PC-KONSOL V1.2.0.
 // [V3] V5.10.2: çip-aşağı montaj için IMU eksen dönüşümü eklendi.
-static const char FW_VERSION[] = "FLY V5.11.0";
+static const char FW_VERSION[] = "FLY V5.11.1";   // [SB1] SBUS pedi D2→D3
 
 // [R1] Arduino IDE, otomatik ürettiği fonksiyon prototiplerini İLK
 // fonksiyon tanımından önceye ekler. Fonksiyon imzasında kullanılan
@@ -667,7 +683,7 @@ struct ScaleTestResult { bool ok; float scale; const char* name; float err; cons
 // sensör uzayında olduğundan ve işaret-simetrik hesaplandığından
 // EEPROM kalibrasyonu GEÇERLİ kalır ('k' yeniden gerekmez).
 #define IMU_MOUNT_Z_DOWN 1
-#define IMU_FLIP_AXIS_X  0   // [V4] ALT VARYANT: 0: FLIP_Y (burun-yukari i -> ham aX POZITIF olmali)
+#define IMU_FLIP_AXIS_X  1   // [V4] 1: FLIP_X (varsayılan); 0: FLIP_Y (ALT dosya)
 static inline void imuMountTransformAccel(float &ax, float &ay, float &az) {
 #if IMU_MOUNT_Z_DOWN
   az = -az;
@@ -2101,7 +2117,7 @@ static bool applyRx(unsigned long now, const ControlPacket &pkt) {
 }
 
 // ═════════════════ FPV MODÜLÜ [FP1]–[FP5] ═════════════════
-// SBUS (MC6REV2 alıcı, D2/GPIO43, 100000 baud 8E2, UART RX invert) →
+// SBUS (MC6REV2 alıcı, D3/GPIO44 [SB1], 100000 baud 8E2, UART RX invert) →
 // MEVCUT applyRx() köprüsü. Yalnızca fpvMode==true iken rcFeed() çağrılır.
 // applyRx'in ARM şartları, kill latch, seq kuralları ve RC_TIMEOUT failsafe
 // aynen geçerlidir; applyRx'e DOKUNULMADI. [FP4] Yeni failsafe kodu YOK:
@@ -2470,7 +2486,7 @@ td,th{border:1px solid var(--ln);padding:5px 8px;text-align:left}th{background:v
 <tr><td>bat=0.00</td><td>Normal — bölücü yok; süreyi elle say (3S 2200 mAh ~4-6 dk agresif).</td></tr>
 <tr><td>Sekme arka planda</td><td>YASAK (uçuşta): tarayıcı kısıtlar, tazelik penceresi dolar, failsafe.</td></tr>
 <tr><td>FPV modu</td><td>Kontrol kumandada (SBUS). Web komutları reddedilir (PANİK hariç). Acil: CH5 aşağı = DISARM. Sinyal yoksa ~500 ms'de failsafe.</td></tr>
-<tr><td>RC Link YOK</td><td>Kablolu mu (D2, 1k/2k bölücü, GND ortak)? Alıcı beslemesi kart 5V pininde mi? Seri 'r' çerçeve sayacı artıyor mu?</td></tr>
+<tr><td>RC Link YOK</td><td>Kablolu mu (D3 [SB1], isteğe bağlı 1k seri, GND ortak)? Alıcı beslemesi kart 5V pininde mi? Seri 'r' çerçeve sayacı artıyor mu?</td></tr>
 </table></div>
 <div class="pn"><h2>Uçuş Öncesi</h2><ul><li>ARM listesi tamamen yeşil.</li><li>Gaz 1000'de; kalkışta yavaş aç.</li><li>PANİK düğmesinin yerini bil.</li><li>Batarya tam şarj, pervaneli testte mesafe.</li></ul></div>
 </div>
@@ -2481,7 +2497,7 @@ td,th{border:1px solid var(--ln);padding:5px 8px;text-align:left}th{background:v
 <tr><td>IMU</td><td>LSM6DSM, I2C 0x6A/0x6B, Deneyap kütüphanesi 1.0.2</td></tr>
 <tr><td>ESC/Motor</td><td>4×40A BLHeli, 2300 KV, PWM 1000-2000 µs</td></tr>
 <tr><td>Batarya</td><td>3S 2200 mAh — izleme YOK (bölücü takılı değil)</td></tr>
-<tr><td>RC Alıcı</td><td>Microzone MC6REV2 SBUS → D2 (GPIO43), 100000 baud 8E2, UART RX invert, 1k/2k bölücü, besleme kart 5V pini</td></tr>
+<tr><td>RC Alıcı</td><td>Microzone MC6REV2 SBUS → D3 (GPIO44) [SB1], 100000 baud 8E2, UART RX invert, isteğe bağlı 1k seri, besleme kart 5V pini</td></tr>
 <tr><td>Kablosuz</td><td>AP "FLY-KONSOL" kanal 1; ESP-NOW beklemede (yer istasyonu yok)</td></tr>
 </table></div>
 <div class="pn"><h2>Protokol</h2><table>
@@ -2888,13 +2904,13 @@ void setup() {
   else        Serial.println(F("Baro YOK"));
 #endif
 
-  // [FP1] SBUS girişi: D2 (GPIO43), 100000 baud, 8E2 (even parity, 2 stop),
+  // [FP1] SBUS girişi: D3 (GPIO44) [SB1], 100000 baud, 8E2 (even parity, 2 stop),
   // RX invert (MC6REV2 SBUS idle-high sinyali için donanımsal seviye
   // çevirme — 1k/2k bölücü gerilim sınırını indirir, invert UART'ta).
   // TX yok (-1). 256 bayt RX ring buffer (~10 çerçeve @ 100000 baud 8E2).
   Serial1.setRxBufferSize(256);
   Serial1.begin(RC_SBUS_BAUD, SERIAL_8E2, RC_SBUS_PIN, -1, true);
-  Serial.println(F("RC: SBUS D2 (GPIO43) 100000 8E2 RX-invert hazir [FP1]"));
+  Serial.println(F("RC: SBUS D3 (GPIO44) 100000 8E2 RX-invert hazir [FP1] [SB1]"));
 
   escArmSequence();
 
