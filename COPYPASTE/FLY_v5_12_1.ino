@@ -1,6 +1,31 @@
 /*
  * ═══════════════════════════════════════════════════════════════════
- *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.12.0]
+ *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.12.1]
+ *
+ *  V5.12.0 → V5.12.1 düzeltmesi (kullanıcı hatası bildirimi: FPV'de web
+ *  ARM uygulanmıyordu — kumanda gazı motorları döndürmüyordu):
+ *   [K4] KESİN HATA — FPV modunda web ARM/DISARM/KILL applyRx'in SEQ
+ *        REPLAY korumasına takılıyordu. Kök neden: FPV'de rcFeed her
+ *        döngüde applyRx besler (rcSeq saniyede ~1000+ artar) ve
+ *        lastSeq bu hızla büyür; web komutu ise BAĞIMSIZ webSeq sayacını
+ *        kullanır. İki sayaç aynı sayı bölgesine düşünce web paketinin
+ *        delta'sı [-1000,0] aralığına girer → applyRx paketi "replay"
+ *        sanıp REDDER (V5.12.0'da [K1] ile eklenen web ARM yolu bu
+ *        korumaya hiç hesap katmamıştı; [V1]'in FPV-içi kardeşi). ARM
+ *        hiç uygulanmaz → armed=0 → kumanda gazı motorları döndürmez.
+ *        PANİK/KILL aynı risk altındaydı (zamanlamaya göre reddedilebilir).
+ *        ÇÖZÜM — tek seq sayacı ilkesi: web ARM/DISARM/KILL artık
+ *        applyRx'e DOĞRUDAN gitmez; pendingWebCmd kuyruğuna yazılır
+ *        (TTL 500 ms) ve rcFeed bir SONRAKİ SBUS çerçevesine cmd alanı
+ *        olarak enjekte eder → paket rcSeq taşır (delta=+1 → asla
+ *        reddedilmez), gaz/eks alanları GERÇEK SBUS değerleridir, ARM
+ *        şartları (gaz boşta, kalibOk, tilt, escReady) aynen applyRx'te
+ *        işler. SBUS ÖLÜYKEN gelen web DISARM/KILL: applyRx'e
+ *        VERİLMEDEN (lastRxMs tazelenmesin → failsafe zamanlaması
+ *        bozulmasın) doğrudan disarmNow/KILL-latch ile infaz edilir;
+ *        SBUS ölüyken ARM kabul edilmez. handleCmd FPV ARM ön-kontrolü
+ *        (SBUS canlı + gaz boşta → anında 400) korundu. FPV giriş/
+ *        çıkışta kuyruk temizlenir. Normal modDavranışı: DEĞİŞMEDİ.
  *
  *  V5.11.2 → V5.12.0 (YENİ ÖZELLİK — kullanıcı talebi: FPV'de ARM/DISARM
  *  PC'den, kumanda yalnız kontrol; kumanda yolunda gyro testi zorunluluğu
@@ -679,6 +704,12 @@ static uint16_t  rcCh[16];              // ham SBUS kanal değerleri (172..1811)
 static uint32_t  rcLastFrameMs = 0;     // son geçerli çerçeve zamanı
 static uint32_t  rcFrameCount  = 0;     // link kalitesi göstergesi (~70/sn)
 static uint16_t  rcSeq         = 1;     // RC paket seq sayacı (0 ASLA) [FP3]
+// [K4] FPV web komut kuyrugu: web ARM/DISARM/KILL buraya yazılır, rcFeed
+// bir sonraki SBUS çerçevesine cmd olarak enjekte eder (tek seq sayacı →
+// applyRx replay koruması web komutunu asla reddetmez). TTL: bayat komut infazı.
+static int8_t    pendingWebCmd   = -1;
+static uint32_t  pendingWebCmdAt = 0;
+static const uint32_t PENDING_CMD_TTL_MS = 500;
 static uint8_t   sbusBuf[25];           // çerçeve tamponu
 static uint8_t   sbusIdx       = 0;     // çerçeve içindeki konum
 static int8_t    prevCh6State  = -1;    // kenar algılama: -1 bilinmiyor (ilk çerçeve komut üretmez [FP2]); 0 İNİŞ, 1 nötr, 2 KALKIŞ; CH5 kenarı [K2] ile kaldırıldı
@@ -720,7 +751,7 @@ static const uint8_t CALIB_VERSION = 5;
 // [FP6] V5.10.0: FPV modu eklendi; gömülü arayüz PC-KONSOL V1.2.0.
 // [K1-K3] V5.12.0: FPV'de ARM/DISARM web'den; CH5 kenarı kaldırıldı; FPV ARM'da gyro testi serbest.
 // [V3] V5.10.2: çip-aşağı montaj için IMU eksen dönüşümü eklendi.
-static const char FW_VERSION[] = "FLY V5.12.0";   // [K1] FPV web ARM/DISARM + [K2] CH5 kaldırıldı + [K3] FPV gyro testi serbest
+static const char FW_VERSION[] = "FLY V5.12.1";   // [K4] FPV web ARM/DISARM/KILL SBUS akışına enjeksiyon (replay reddi giderildi)
 
 // [R1] Arduino IDE, otomatik ürettiği fonksiyon prototiplerini İLK
 // fonksiyon tanımından önceye ekler. Fonksiyon imzasında kullanılan
@@ -2274,23 +2305,52 @@ static int8_t rcSwitchCmd() {
 // geçer (Bölüm 8). Tek kontrol kaynağı SBUS [FP5]. Sinyal yoksa veya alıcı
 // FAILSAFE bayrağıdaysa applyRx BESLEMEZ → mevcut RC_TIMEOUT_MS(500) +
 // enterFailsafe yolu kendi kendine tetiklenir [FP4].
+// [K4] SBUS ölüyken gelen web DISARM/KILL: applyRx'e VERİLMEDEN infaz
+// edilir (applyRx lastRxMs'i tazelerdi → RC_TIMEOUT/failsafe zamanlaması
+// bozulurdu). ARM bu yolda KABUL EDİLMEZ (SBUS ölüyken arm yok).
+static void rcPendingDispatch(uint32_t now) {
+  if (pendingWebCmd < 0) return;
+  int8_t cmd = pendingWebCmd;
+  pendingWebCmd = -1;
+  if (now - pendingWebCmdAt > PENDING_CMD_TTL_MS) return;   // bayat
+  if (cmd == CMD_KILL) {
+    disarmNow("KILL");
+    killLatched = true; lastFault = FAULT_KILL;             // applyRx KILL dalı ile aynı
+    Serial.println(F("[K4] FPV web KILL (SBUS olmayabilir)"));
+  } else if (cmd == CMD_DISARM) {
+    disarmNow("DISARM");
+    Serial.println(F("[K4] FPV web DISARM (SBUS olmayabilir)"));
+  } else {
+    Serial.println(F("[K4] FPV web ARM reddi: SBUS yok"));
+  }
+}
+
 static void rcFeed(uint32_t now) {
   sbusReadFrame();
 
-  if (!sbusRxOK) return;
+  if (!sbusRxOK) { rcPendingDispatch(now); return; }
   if ((uint32_t)(now - rcLastFrameMs) > RC_STALE_MS) {
     sbusRxOK = false;
+    rcPendingDispatch(now);
     return;
   }
 
   ControlPacket pkt = {};
   int8_t cmd = rcSwitchCmd();
+  // [K4] Web komutu (ARM/DISARM/KILL) tek seferlik SBUS akışına enjekte
+  // edilir: paket rcSeq taşır → applyRx replay koruması asla reddetmez;
+  // gaz/eks alanları GERÇEK SBUS değerleridir → ARM şartları gerçek gazla
+  // işler. CH6 kenarı aynı çerçevede gelirse öncelik RC komutundadır.
+  if (cmd < 0 && pendingWebCmd >= 0) {
+    if (now - pendingWebCmdAt <= PENDING_CMD_TTL_MS) cmd = pendingWebCmd;
+    pendingWebCmd = -1;
+  }
   pkt.cmd          = (cmd >= 0) ? (uint8_t)cmd : CMD_MANUAL;
   pkt.roll         = rcAxis(rcCh[0]);          // CH1 → ROLL
   pkt.pitch        = rcAxis(rcCh[1]);          // CH2 → PITCH
   pkt.throttle     = (int16_t)rcThrottle(rcCh[2]); // CH3 → GAZ
   pkt.yaw          = rcAxis(rcCh[3]);          // CH4 → YAW
-  pkt.killSequence = 1;                        // KILL yalnız web PANİK (değişmez)
+  pkt.killSequence = (cmd == CMD_KILL) ? 6 : 1; // KILL enjeksiyonunda latch [K4]
   pkt.seq          = rcSeq;                    // 0 ASLA; 1'den başlar [FP3]
   if (++rcSeq == 0) rcSeq = 1;
   applyRx(now, pkt);                           // [FP3] MEVCUT yol
@@ -2732,20 +2792,28 @@ static void handleCmd() {
       "{\"ok\":0,\"err\":\"FPV aktif — kontrol kumandada (SBUS); yalniz PANIK/KILL/ARM/DISARM [K1]\"}");
     return;
   }
-  // [K1] FPV ARM güvenliği: web paketinin gaz alanı değil GERÇEK SBUS
-  // gazı denetlenir. ARM için SBUS linki CANLI olmalı ve kumanda gazı
-  // boşta olmalı (yoksa ARM anında yüksek gazla motorları döndürür).
-  if (fpvMode && cmd == CMD_ARM) {
-    if (!sbusRxOK) {
-      server.send(400,"application/json",
-        "{\"ok\":0,\"err\":\"FPV ARM: SBUS linki yok — once kumandayi ac\"}");
-      return;
+  // [K4] FPV'de web ARM/DISARM/KILL applyRx'e DOĞRUDAN gitmez (rcSeq spam'i
+  // replay korumasında reddedebilir → [K4] kök neden); SBUS akışına tek
+  // seferlik enjekte edilir. ARM için anında geri bildirim korundu.
+  if (fpvMode && (cmd == CMD_ARM || cmd == CMD_DISARM || cmd == CMD_KILL)) {
+    if (cmd == CMD_ARM) {
+      if (!sbusRxOK) {
+        server.send(400,"application/json",
+          "{\"ok\":0,\"err\":\"FPV ARM: SBUS linki yok — once kumandayi ac\"}");
+        return;
+      }
+      if (rcThrottle(rcCh[2]) > ARM_MAX_THR) {
+        server.send(400,"application/json",
+          "{\"ok\":0,\"err\":\"FPV ARM: SBUS gaz bosta degil (CH3'u asagi indir)\"}");
+        return;
+      }
     }
-    if (rcThrottle(rcCh[2]) > ARM_MAX_THR) {
-      server.send(400,"application/json",
-        "{\"ok\":0,\"err\":\"FPV ARM: SBUS gaz bosta degil (CH3'u asagi indir)\"}");
-      return;
-    }
+    pendingWebCmd   = (int8_t)cmd;
+    pendingWebCmdAt = millis();
+    char qb[96];
+    snprintf(qb,sizeof(qb),"{\"ok\":1,\"cmd\":%d,\"note\":\"FPV: SBUS akisina eklendi [K4]\"}",(int)cmd);
+    server.send(200,"application/json",qb);
+    return;
   }
   int thr=webClamp(server.arg("thr"),1000,2000,1000);
   int r  =webClamp(server.arg("roll"),-1000,1000,0);
@@ -2796,6 +2864,7 @@ static void handleFpv() {
     sbusRxOK = false;                       // taze cerceve gelene kadar besleme yok
     prevCh6State = -1;                      // [FP2] ilk cerceve komut uretmez ([K2]: CH5 kenari kaldirildi)
     rcSeq = 1;                              // [FP2] yeni RC seq oturumu
+    pendingWebCmd = -1;                     // [K4] bayat komut temizligi
     Serial.println(F("FPV: mod ACIK — kontrol kaynagi SBUS [FP2][FP5]"));
   } else {
     // [V1] FPV çıkışı: web seq sayacı, RC oturumunun applyRx'e bıraktığı
@@ -2808,6 +2877,7 @@ static void handleFpv() {
     } else {
       webSeq = 10000;   // uç değerlerde: büyük geri sıçrama → applyRx "yeni oturum" kabul eder
     }
+    pendingWebCmd = -1;                     // [K4] FPV disinda kuyruk calismaz
     Serial.println(F("FPV: mod KAPALI — kontrol kaynagi web"));
   }
   snprintf(b,sizeof(b),"{\"ok\":1,\"fpv\":%d}", fpvMode?1:0);
@@ -3060,7 +3130,7 @@ void setup() {
   Serial.println(F("Ilk kullanim: 'i' → 'u' → 'g'"));
   Serial.println(F("ARM oncesi 'g' ZORUNLU (yalniz NORMAL mod; FPV'de serbest [K3])"));
   Serial.println(F("FPV: 'r' ile SBUS kanal izle; mod gecisi web FPV sekmesinde"));
-  Serial.println(F("FPV ARM/DISARM web'den [K1]; CH5 kenari yok [K2]; FPV ARM'da gyro testi serbest [K3]"));
+  Serial.println(F("FPV ARM/DISARM web'den [K1][K4]; CH5 kenari yok [K2]; FPV ARM'da gyro testi serbest [K3]"));
 }
 
 // ═════════════════ LOOP ═════════════════
