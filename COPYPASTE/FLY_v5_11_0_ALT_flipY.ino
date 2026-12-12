@@ -1,6 +1,6 @@
 /*
  * ═══════════════════════════════════════════════════════════════════
- *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.10.3]
+ *  Deneyap Kart v2 — Quadcopter FC (FLIGHT)  [FLY V5.11.0]
  *
  *  V5.10.1 → V5.10.2 düzeltmesi (çip-AŞAĞI montaj için IMU eksen dönüşümü;
  *  kart mekanik olarak çevrilemediği için düzeltme KOD tarafında yapıldı):
@@ -29,6 +29,24 @@
  *        tanımlanmıştı; Arduino prototipleri ilk fonksiyondan önceye eklediği
  *        için prototipler struct'tan önce düştü. Düzeltme: struct tanımı
  *        [V3] bloğundan ÖNCEYE taşındı; davranış değişmedi (V5.10.3).
+ *
+ *  V5.10.3 → V5.11.0 (YENİ ÖZELLİK — kullanıcı talebi: batarya akım
+ *  bütçesi sınırlayıcı; donanım: 2200 mAh 30C 3S LiPo, 2200 KV, 40 A ESC,
+ *  5x4.5x3 pervane):
+ *   [L1] EKLEME — Batarya sürekli akım tavanı = 2.2 Ah × 30 C = 66 A.
+ *        Kartta akım sensörü YOK olduğundan akım GAZDAN MODELLE tahmin
+ *        edilir: I_est = Σ MOTOR_I_FULL_A × x_i² (x_i = (m_i-1000)/1000).
+ *        I_est > 66 A olursa TÜM motor sapmaları tek katsayıyla
+ *        (ölçekli) kısılır → mixer geometrisi BOZULMAZ, yalnız toplam
+ *        itki kısılır. control() içindeki tek çıkış noktasında çalıştığından
+ *        FPV/SBUS dahil TÜM kontrol kaynaklarını kapsar. Sınır aktifken
+ *        PID integratörleri dondurulur (limPrev; anti-windup → sınır
+ *        kalkınca sıçrama olmaz). ARM (gaz ≤1030), failsafe (gaz→min)
+ *        ve motor testi ('1'-'4', tezgâh) sınırlayıcının DIŞINDA.
+ *        MOTOR_I_FULL_A=40 A TAHMİNİDİR — DONANIMDA DOĞRULANMALI
+ *        (tezgâhta tek motor tam-gaz akımı ölçülüp sabit güncellenmeli).
+ *        Telemetri değişmedi: TEL JSON ve PC-KONSOL V1.2.0 aynen;
+ *        m= satırına yalnızca görsel 'Iest/lim' alanları eklendi.
  *
  *  V5.10.0 → V5.10.1 düzeltmesi (V5.10.0 TAM DENETİM turu; 10 adımlı
  *  protokol; tek mantık bulgusu yamalandı, diğer bulgular raporda):
@@ -623,7 +641,7 @@ static const uint8_t CALIB_VERSION = 5;
 // Sürüm sabiti (standart md.4): başlık, setup mesajı ve raporla AYNI olmalı.
 // [FP6] V5.10.0: FPV modu eklendi; gömülü arayüz PC-KONSOL V1.2.0.
 // [V3] V5.10.2: çip-aşağı montaj için IMU eksen dönüşümü eklendi.
-static const char FW_VERSION[] = "FLY V5.10.3";
+static const char FW_VERSION[] = "FLY V5.11.0";
 
 // [R1] Arduino IDE, otomatik ürettiği fonksiyon prototiplerini İLK
 // fonksiyon tanımından önceye ekler. Fonksiyon imzasında kullanılan
@@ -649,7 +667,7 @@ struct ScaleTestResult { bool ok; float scale; const char* name; float err; cons
 // sensör uzayında olduğundan ve işaret-simetrik hesaplandığından
 // EEPROM kalibrasyonu GEÇERLİ kalır ('k' yeniden gerekmez).
 #define IMU_MOUNT_Z_DOWN 1
-#define IMU_FLIP_AXIS_X  1   // [V4] 1: FLIP_X (varsayılan); 0: FLIP_Y (ALT dosya)
+#define IMU_FLIP_AXIS_X  0   // [V4] ALT VARYANT: 0: FLIP_Y (burun-yukari i -> ham aX POZITIF olmali)
 static inline void imuMountTransformAccel(float &ax, float &ay, float &az) {
 #if IMU_MOUNT_Z_DOWN
   az = -az;
@@ -1855,6 +1873,39 @@ static float ratePid(float err, float gyro, float prevG, float &i, float dt,
   return kp*err + i + d;
 }
 
+// ═════════════ [L1] BATARYA AKIM BÜTÇESİ SINIRLAYICISI ══════════════
+// 2200 mAh 30C 3S → sürekli akım tavanı 66 A. Akım sensörü yok;
+// gazdan model tahmini (x_i²). Aşımında tüm motor sapmaları tek
+// katsayıyla ölçeklenir (mixer geometrisi korunur).
+#define BAT_CAPACITY_MAH 2200
+#define BAT_C_RATING     30
+#define MOTOR_I_FULL_A   40.0f   // tam gazda tek motor tahmini [A] — DONANIMDA DOĞRULANMALI
+#define BAT_I_MAX_A      ((float)BAT_CAPACITY_MAH * BAT_C_RATING / 1000.0f)  // 66.0 A
+static float   estIA   = 0;    // son döngüde tahmin edilen toplam akım [A]
+static bool    limPrev = false;// önceki döngüde sınır aktif miydi (PID anti-windup)
+static uint32_t limCount = 0;  // toplam devreye girme sayısı
+static void applyCurrentBudget() {
+  estIA = 0; limPrev = false;
+  if (!armed || failsafe) return;
+  float x1=(m1-MIN_US)*0.001f, x2=(m2-MIN_US)*0.001f;
+  float x3=(m3-MIN_US)*0.001f, x4=(m4-MIN_US)*0.001f;
+  float sum = MOTOR_I_FULL_A*(x1*x1 + x2*x2 + x3*x3 + x4*x4);
+  estIA = sum;
+  if (sum <= BAT_I_MAX_A) return;
+  float sc = sqrtf(BAT_I_MAX_A / sum);
+  m1 = constrain(MIN_US + (int)((m1-MIN_US)*sc), MIN_US, MAX_US);
+  m2 = constrain(MIN_US + (int)((m2-MIN_US)*sc), MIN_US, MAX_US);
+  m3 = constrain(MIN_US + (int)((m3-MIN_US)*sc), MIN_US, MAX_US);
+  m4 = constrain(MIN_US + (int)((m4-MIN_US)*sc), MIN_US, MAX_US);
+  limPrev = true; limCount++;
+  static unsigned long limLogT = 0;
+  unsigned long nms = millis();
+  if (nms - limLogT >= 1000) { limLogT = nms;
+    Serial.printf("[L1] AKIM SINIRI: est=%.1fA > %.0fA, itki b\u00fct\u00e7eye k\u0131s\u0131ld\u0131 (x%.2f)\n",
+                  sum, BAT_I_MAX_A, sc);
+  }
+}
+
 static void control(float dt) {
   if (!armed && motorTestId>0 && millis()<motorTestUntil) {
     m1=m2=m3=m4=MIN_US;
@@ -1878,9 +1929,9 @@ static void control(float dt) {
   bool sat=(m1>=MAX_US-2||m2>=MAX_US-2||m3>=MAX_US-2||m4>=MAX_US-2||
             (m1<=MIN_US+2&&m2<=MIN_US+2&&m3<=MIN_US+2&&m4<=MIN_US+2));
 
-  float uR=ratePid(desR-gx,gx,prevGx,iRoll, dt,Kp_rate,Ki_rate,Kd_rate,80,!sat);
-  float uP=ratePid(desP-gy,gy,prevGy,iPitch,dt,Kp_rate,Ki_rate,Kd_rate,80,!sat);
-  float uY=ratePid(tgtYawRate-gz,gz,prevGz,iYaw,dt,Kp_yaw,Ki_yaw,0.0f,40,!sat);
+  float uR=ratePid(desR-gx,gx,prevGx,iRoll, dt,Kp_rate,Ki_rate,Kd_rate,80,(!sat && !limPrev));   // [L1] limPrev=anti-windup
+  float uP=ratePid(desP-gy,gy,prevGy,iPitch,dt,Kp_rate,Ki_rate,Kd_rate,80,(!sat && !limPrev));   // [L1]
+  float uY=ratePid(tgtYawRate-gz,gz,prevGz,iYaw,dt,Kp_yaw,Ki_yaw,0.0f,40,(!sat && !limPrev));   // [L1]
 
   uR=constrain(uR,-PID_OUT_LIM,PID_OUT_LIM)*MIX_ROLL;
   uP=constrain(uP,-PID_OUT_LIM,PID_OUT_LIM)*MIX_PITCH;
@@ -1893,6 +1944,8 @@ static void control(float dt) {
   m2=constrain(b-(int)uR-(int)uP+(int)uY,MIN_US,MAX_US);
   m3=constrain(b+(int)uR-(int)uP-(int)uY,MIN_US,MAX_US);
   m4=constrain(b+(int)uR+(int)uP+(int)uY,MIN_US,MAX_US);
+
+  applyCurrentBudget();   // [L1] batarya akım bütçesi (tüm kontrol kaynakları)
 }
 
 // ═════════════════ OTO PROFİL ═════════════════
@@ -2669,6 +2722,8 @@ static void webDiagRun(char c) {
     case 's':
       Serial.printf("R=%.1f P=%.1f Y=%.1f gx=%.1f g0=%.2f scale=%.6f alt=%.2f bat=%.2f mode=%u cal=%d ver=%d\n",
         roll,pitch,yaw,gx,g0,gyroScaleDps,altEst,batV,mode,calibOk?1:0,gyroScaleVerified?1:0);
+      Serial.printf("[L1] batarya=%dmAh %dC sinir=%.0fA estI=%.1fA girisSayisi=%u\n",
+        BAT_CAPACITY_MAH, BAT_C_RATING, BAT_I_MAX_A, estIA, (unsigned)limCount);
       break;
     case 't': {
       uint32_t avg = loopStats.n ? (uint32_t)(loopStats.sum_us/loopStats.n) : 0;
@@ -2722,6 +2777,8 @@ static void handleSerial() {
     else if (c=='s'||c=='S') {
       Serial.printf("R=%.1f P=%.1f Y=%.1f gx=%.1f g0=%.2f scale=%.6f alt=%.2f bat=%.2f mode=%u cal=%d ver=%d\n",
         roll,pitch,yaw,gx,g0,gyroScaleDps,altEst,batV,mode,calibOk?1:0,gyroScaleVerified?1:0);
+      Serial.printf("[L1] batarya=%dmAh %dC sinir=%.0fA estI=%.1fA girisSayisi=%u\n",
+        BAT_CAPACITY_MAH, BAT_C_RATING, BAT_I_MAX_A, estIA, (unsigned)limCount);
     }
     else if (c=='m'||c=='M') Serial.printf("MIX %d %d %d\n",MIX_ROLL,MIX_PITCH,MIX_YAW);
     else if (c=='r'||c=='R') {
@@ -2787,6 +2844,9 @@ void setup() {
   }
 
 #if IMU_MOUNT_Z_DOWN
+  // [L1] akım bütçesi bilgilendirmesi
+  Serial.printf("[L1] Batarya akim sinirlayici AKTIF: %dmAh x %dC = %.0fA tavan (motor tahmini %.0fA)\n",
+                BAT_CAPACITY_MAH, BAT_C_RATING, BAT_I_MAX_A, MOTOR_I_FULL_A);
   // [V3] Aktif montaj dönüşümü bilgilendirmesi (teşhis karışıklığını önler:
   // 'i' HAM değer basar — aZ düz kartta -1g GÖRÜNÜR; dönüşmüş değerler
   // m=/TEL satırlarındadır).
@@ -3010,8 +3070,8 @@ void loop() {
   if (now-telT>=40) { telT=now; sendTel(); }
   if (now-logT>=250) {
     logT=now;
-    Serial.printf("m=%u arm=%d R=%.1f P=%.1f gx=%.1f thr=%d alt=%.2f vel=%.2f\n",
-      mode, armed?1:0, roll, pitch, gx, outThr, altEst, velZ);
+    Serial.printf("m=%u arm=%d R=%.1f P=%.1f gx=%.1f thr=%d alt=%.2f vel=%.2f Iest=%.0fA lim=%d\n",
+      mode, armed?1:0, roll, pitch, gx, outThr, altEst, velZ, estIA, limPrev?1:0);
   }
 
   // [W1] PC-KONSOL JSON telemetrisi (10 Hz). Tek satir, \n ile biter;
